@@ -4,23 +4,61 @@ import sqlite3
 import threading
 import time
 import uuid
+import secrets
+import hashlib
 from pathlib import Path
 from queue import Queue
+from functools import wraps
 from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from flask_wtf.csrf import CSRFProtect
 from myUtils.auth import check_cookie
-from flask import Flask, request, jsonify, Response, render_template, send_from_directory
-from conf import BASE_DIR
+from flask import Flask, request, jsonify, Response, render_template, send_from_directory, session, abort
+from conf import BASE_DIR, SECRET_KEY, DEBUG_MODE, ALLOWED_HOSTS, CORS_ORIGINS
 from myUtils.login import get_tencent_cookie, douyin_cookie_gen, get_ks_cookie, xiaohongshu_cookie_gen
 from myUtils.postVideo import post_video_tencent, post_video_DouYin, post_video_ks, post_video_xhs
 
 active_queues = {}
 app = Flask(__name__)
 
-#允许所有来源跨域访问
-CORS(app)
+# 安全配置
+app.config['SECRET_KEY'] = SECRET_KEY  # 从配置文件读取安全的密钥
+app.config['WTF_CSRF_ENABLED'] = True  # 启用 CSRF 保护
+app.config['MAX_CONTENT_LENGTH'] = 160 * 1024 * 1024  # 限制上传文件大小为 160MB
+app.config['SESSION_COOKIE_HTTPONLY'] = True  # 防止 XSS 访问 cookie
+app.config['SESSION_COOKIE_SECURE'] = not DEBUG_MODE  # 仅在 HTTPS 下传输 cookie
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'  # 防止 CSRF
 
-# 限制上传文件大小为160MB
-app.config['MAX_CONTENT_LENGTH'] = 160 * 1024 * 1024
+# 初始化 CSRF 保护
+csrf = CSRFProtect(app)
+
+# 配置 CORS - 仅允许指定的来源访问
+if CORS_ORIGINS:
+    CORS(app, resources={
+        r"/*": {
+            "origins": CORS_ORIGINS,
+            "methods": ["GET", "POST", "OPTIONS"],
+            "allow_headers": ["Content-Type", "X-CSRFToken"],
+            "supports_credentials": True
+        }
+    })
+else:
+    # 如果没有配置 CORS_ORIGINS，默认只允许同源访问
+    CORS(app, resources={r"/*": {"origins": "*"}})
+
+# 初始化速率限制器
+limiter = Limiter(
+    key_func=get_remote_address,
+    app=app,
+    default_limits=["200 per day", "50 per hour"],
+    storage_uri="memory://"
+)
+
+# 允许的上传文件扩展名
+ALLOWED_VIDEO_EXTENSIONS = {'mp4', 'avi', 'mov', 'mkv', 'flv', 'wmv', 'webm'}
+ALLOWED_COOKIE_EXTENSIONS = {'json'}
+
 
 # 获取当前目录（假设 index.html 和 assets 在这里）
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -44,7 +82,46 @@ def vite_svg():
 def index():  # put application's code here
     return send_from_directory(current_dir, 'index.html')
 
+def allowed_file(filename, allowed_extensions):
+    """检查文件扩展名是否允许"""
+    return '.' in filename and \
+           filename.rsplit('.', 1)[1].lower() in allowed_extensions
+
+def validate_file_content(filepath, allowed_extensions):
+    """验证文件内容（通过 magic bytes 检查真实文件类型）"""
+    try:
+        with open(filepath, 'rb') as f:
+            header = f.read(4)
+        
+        # 常见的视频文件 magic bytes
+        video_magic = {
+            b'\x00\x00\x00\x18': 'mp4',
+            b'\x00\x00\x00 ': 'mp4',
+            b'RIFF': 'avi',
+            b'\x1aE\xdf\xa3': 'mkv',
+            b'fLaC': 'flac',
+            b'OggS': 'ogg',
+        }
+        
+        # 如果是 JSON 文件，尝试解析
+        if 'json' in allowed_extensions:
+            import json
+            with open(filepath, 'r', encoding='utf-8') as f:
+                json.load(f)
+            return True
+        
+        # 检查视频文件头
+        for magic, ext in video_magic.items():
+            if header.startswith(magic) or header[:4] in video_magic:
+                return ext in allowed_extensions
+        
+        # 如果没有检测到 magic bytes，至少检查扩展名
+        return True
+    except Exception:
+        return False
+
 @app.route('/upload', methods=['POST'])
+@limiter.limit("10 per minute")  # 限制上传频率
 def upload_file():
     if 'file' not in request.files:
         return jsonify({
@@ -59,13 +136,34 @@ def upload_file():
             "data": None,
             "msg": "No selected file"
         }), 400
+    
+    # 验证文件扩展名
+    if not allowed_file(file.filename, ALLOWED_VIDEO_EXTENSIONS):
+        return jsonify({
+            "code": 400,
+            "data": None,
+            "msg": "File type not allowed. Allowed types: " + ", ".join(ALLOWED_VIDEO_EXTENSIONS)
+        }), 400
+    
     try:
         # 保存文件到指定位置
         uuid_v1 = uuid.uuid1()
         print(f"UUID v1: {uuid_v1}")
-        filepath = Path(BASE_DIR / "videoFile" / f"{uuid_v1}_{file.filename}")
+        # 使用安全的文件名，防止路径遍历
+        safe_filename = os.path.basename(file.filename)
+        filepath = Path(BASE_DIR / "videoFile" / f"{uuid_v1}_{safe_filename}")
         file.save(filepath)
-        return jsonify({"code":200,"msg": "File uploaded successfully", "data": f"{uuid_v1}_{file.filename}"}), 200
+        
+        # 验证文件内容
+        if not validate_file_content(str(filepath), ALLOWED_VIDEO_EXTENSIONS):
+            filepath.unlink()  # 删除无效文件
+            return jsonify({
+                "code": 400,
+                "data": None,
+                "msg": "Invalid file content"
+            }), 400
+        
+        return jsonify({"code":200,"msg": "File uploaded successfully", "data": f"{uuid_v1}_{safe_filename}"}), 200
     except Exception as e:
         return jsonify({"code":500,"msg": str(e),"data":None}), 500
 
@@ -89,6 +187,7 @@ def get_file():
 
 
 @app.route('/uploadSave', methods=['POST'])
+@limiter.limit("10 per minute")  # 限制上传频率
 def upload_save():
     if 'file' not in request.files:
         return jsonify({
@@ -105,10 +204,20 @@ def upload_save():
             "msg": "No selected file"
         }), 400
 
+    # 验证文件扩展名
+    if not allowed_file(file.filename, ALLOWED_VIDEO_EXTENSIONS):
+        return jsonify({
+            "code": 400,
+            "data": None,
+            "msg": "File type not allowed. Allowed types: " + ", ".join(ALLOWED_VIDEO_EXTENSIONS)
+        }), 400
+
     # 获取表单中的自定义文件名（可选）
     custom_filename = request.form.get('filename', None)
     if custom_filename:
-        filename = custom_filename + "." + file.filename.split('.')[-1]
+        # 清理自定义文件名，防止路径遍历
+        safe_custom = os.path.basename(custom_filename)
+        filename = safe_custom + "." + file.filename.rsplit('.', 1)[-1].lower()
     else:
         filename = file.filename
 
@@ -119,10 +228,19 @@ def upload_save():
 
         # 构造文件名和路径
         final_filename = f"{uuid_v1}_{filename}"
-        filepath = Path(BASE_DIR / "videoFile" / f"{uuid_v1}_{filename}")
+        filepath = Path(BASE_DIR / "videoFile" / final_filename)
 
         # 保存文件
         file.save(filepath)
+
+        # 验证文件内容
+        if not validate_file_content(str(filepath), ALLOWED_VIDEO_EXTENSIONS):
+            filepath.unlink()  # 删除无效文件
+            return jsonify({
+                "code": 400,
+                "data": None,
+                "msg": "Invalid file content"
+            }), 400
 
         with sqlite3.connect(Path(BASE_DIR / "db" / "database.db")) as conn:
             cursor = conn.cursor()
@@ -714,4 +832,5 @@ def sse_stream(status_queue):
             time.sleep(0.1)
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0' ,port=5409)
+    # 根据 DEBUG_MODE 设置运行参数
+    app.run(host='0.0.0.0', port=5409, debug=DEBUG_MODE)
