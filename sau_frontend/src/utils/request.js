@@ -1,18 +1,39 @@
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 
-// 创建axios实例
+// 创建 axios 实例
 const request = axios.create({
   baseURL: import.meta.env.VITE_API_BASE_URL || 'http://localhost:5409',
   headers: {
     'Content-Type': 'application/json'
-  }
+  },
+  withCredentials: true  // 允许携带 cookie，用于 CSRF 保护
 })
+
+// 从 cookie 中获取 CSRF token
+function getCSRFToken() {
+  const name = 'csrf_token='
+  const decodedCookie = decodeURIComponent(document.cookie)
+  const ca = decodedCookie.split(';')
+  for (let i = 0; i < ca.length; i++) {
+    let c = ca[i].trim()
+    if (c.indexOf(name) === 0) {
+      return c.substring(name.length, c.length)
+    }
+  }
+  return ''
+}
 
 // 请求拦截器
 request.interceptors.request.use(
   (config) => {
-    // 可以在这里添加token等认证信息
+    // 添加 CSRF token 到请求头
+    const csrfToken = getCSRFToken()
+    if (csrfToken) {
+      config.headers['X-CSRFToken'] = csrfToken
+    }
+    
+    // 可以在这里添加 token 等认证信息
     const token = localStorage.getItem('token')
     if (token) {
       config.headers.Authorization = `Bearer ${token}`
@@ -41,7 +62,7 @@ request.interceptors.response.use(
   (error) => {
     console.error('响应错误:', error)
     
-    // 处理HTTP错误状态码
+    // 处理 HTTP 错误状态码
     if (error.response) {
       const { status } = error.response
       switch (status) {
